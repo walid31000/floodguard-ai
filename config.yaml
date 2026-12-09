@@ -1,0 +1,165 @@
+study_period:
+  start: "2020-01-01"   # UTC, inclusive
+  end: "2025-12-31"     # UTC, inclusive (whole day)
+
+split_fractions: [0.70, 0.15, 0.15]
+
+evaluation:
+  horizons_h: [3, 6]
+  primary_metrics: [rmse, skill_vs_persistence]
+  reference: persistence
+
+features:
+  trim_lags_h: [1, 3, 6]
+  input_lookback_h: 6   # gap_flag covers hours t-6 .. t, so the lag-6 Trim value is included
+  notes:
+    - "soil moisture: standardise per column using train block statistics only (not implemented yet)"
+
+paths:
+  raw_dir: data/raw
+  manifest: data/manifest.csv
+  reports_dir: reports
+  database: data/floodguard.db
+  schema: sql/schema.sql
+
+download:
+  timeout_s: 300   # six years of hourly ERA5 per point can take minutes
+  retries: 1
+  retry_wait_s: 5
+  opw_pause_s: 2
+
+opw:
+  source_id: opw
+  name: "OPW Hydro-Data water levels"
+  provider: "Office of Public Works"
+  homepage: "https://waterlevel.ie/hydro-data/"
+  licence: "CC BY 4.0 (waterlevel.ie, OPW)"
+  interval: 15min
+  complete_url: "https://waterlevel.ie/hydro-data/data/internet/stations/0/{station_no}/S/Waterlevel_complete.zip"
+  recent_url: "https://waterlevel.ie/data/month/{station_no}_0001.csv"
+  files:
+    complete_zip: "opw/{station_no}_waterlevel_complete.zip"
+    tsvalues: "opw/{station_no}_tsvalues.csv"
+    recent: "opw/{station_no}_recent.csv"
+  stations:
+    navan_weir:
+      station_no: "07009"
+      role: target
+      name: "Navan Weir"
+      latitude: 53.64355944     # from the tsvalues.csv header
+      longitude: -6.6720575
+    trim:
+      station_no: "07005"
+      role: upstream
+      name: "Trim"
+      latitude: 53.55640528
+      longitude: -6.791843889
+  # values carrying one of these quality codes are set to NULL by the cleaning
+  exclude_quality_codes: []
+  # 15 min level changes above this flag the later reading as a spike; applied after clean.suspect_periods
+  max_step_m: 0.15
+  # No table of quality code meanings was found on these pages, so none is listed here.
+  quality_code_meanings: {}
+  quality_code_lookup:
+    checked_on: "2026-12-08"
+    urls:
+      - "https://waterlevel.ie/hydro-data/"
+      - "https://waterlevel.ie/disclaimer/"
+      - "https://waterlevel.ie/faq/"
+    result: >-
+      No table of quality code meanings found. The hydro-data page is a script
+      application with no text content; the disclaimer and FAQ pages state that the
+      data is provisional, unchecked and not validated, and give no code list.
+
+met:
+  source_id: met_eireann
+  name: "Met Eireann hourly climate data"
+  provider: "Met Eireann"
+  homepage: "https://www.met.ie/climate/available-data/historical-data"
+  licence: "CC BY 4.0 (Met Eireann)"
+  station_id: "1375"
+  station_name: "Dunsany"
+  latitude: 53.516          # from the hly1375.csv header
+  longitude: -6.660
+  interval: 1h
+  url: "https://clidata.met.ie/cli/climate_data/webdata/hly1375.csv"
+  file: "met/hly1375.csv"
+  # irain codes the file preamble describes as "not available": rain set to NULL
+  irain_not_valid: [8]
+
+openmeteo:
+  source_id: open_meteo
+  name: "Open-Meteo historical weather API (ERA5)"
+  provider: "Open-Meteo; ERA5 by ECMWF, Copernicus"
+  homepage: "https://open-meteo.com/en/docs/historical-weather-api"
+  licence: "CC BY 4.0 (Open-Meteo; ERA5, Copernicus)"
+  interval: 1h
+  base_url: "https://archive-api.open-meteo.com/v1/archive"
+  model: era5
+  timezone: GMT
+  hourly: [precipitation, soil_moisture_0_to_7cm, soil_moisture_7_to_28cm]
+  file: "openmeteo/era5_{point}.json"
+  grid_resolution_deg: 0.25
+  manifest_note: "replaces the best match download (archived in data/raw/openmeteo_best_match)"
+  # requested point -> expected ERA5 0.25 degree cell returned by the API
+  points:
+    upper_boyne: {latitude: 53.35, longitude: -7.10, cell_latitude: 53.25, cell_longitude: -7.00}
+    deel: {latitude: 53.55, longitude: -7.20, cell_latitude: 53.50, cell_longitude: -7.25}
+    mid_boyne: {latitude: 53.46, longitude: -6.95, cell_latitude: 53.50, cell_longitude: -7.00}
+    lower_boyne: {latitude: 53.60, longitude: -6.72, cell_latitude: 53.50, cell_longitude: -6.75}
+
+clean:
+  start: "2019-12-31T00:00:00Z"   # inclusive; one day before the study grid for the first hour
+  end: "2025-12-31T23:59:59Z"     # inclusive
+  top_changes: 20
+  figure: reports/figures/missingness_by_month.png
+  # Navan level changes to look at before a spike rule is chosen; nothing here flags data
+  episodes:
+    figure: reports/figures/navan_episodes.png
+    context_h: 24        # hours shown before the start and after the end
+    trim_after_h: 12
+    point: lower_boyne   # ERA5 cell shown with Dunsany rain
+    list:
+      - {start: "2020-01-06T11:45:00Z", end: "2020-01-06T11:45:00Z"}
+      - {start: "2020-03-05T07:45:00Z", end: "2020-03-05T07:45:00Z"}
+      - {start: "2020-04-20T17:45:00Z", end: "2020-04-21T07:45:00Z"}
+      - {start: "2020-06-27T08:45:00Z", end: "2020-06-27T17:45:00Z"}
+      - {start: "2025-08-04T01:30:00Z", end: "2025-08-04T01:30:00Z"}
+  # A jump larger than min_jump_m followed by flat_changes changes all smaller than flat_m:
+  # the reading gets step_flag = 1 (rule level_step); its value is kept.
+  jump_then_flat: {min_jump_m: 0.05, flat_m: 0.002, flat_changes: 4}
+  # Sensor faults: readings from start (inclusive) to end (exclusive) are set to NULL
+  # (rule suspect_period). end is the first reading after the period; end_rule says
+  # how it was found, and the cleaning recomputes it and stops if it disagrees.
+  suspect_periods:
+    - station: "07009"
+      start: "2020-03-05T07:30:00Z"
+      end: "2020-03-05T08:30:00Z"
+      end_rule: next_gap
+      reason: "+0.40 m with 0 mm rain, Trim flat, readings stop after"
+      evidence: reports/figures/navan_episodes.png
+    - station: "07009"
+      start: "2020-04-20T11:30:00Z"
+      end: "2020-04-21T08:00:00Z"
+      end_rule: next_gap
+      reason: "about +1.5 m from 11:30 with 0 mm rain, Trim flat, 15-day gap follows"
+      evidence: reports/figures/navan_episodes.png
+    - station: "07009"
+      start: "2020-06-27T08:30:00Z"
+      end: "2020-06-29T13:15:00Z"
+      end_rule: {return_within_m: 0.05}
+      reason: "+1.76 m in 9 h with 2 mm rain, Trim flat"
+      evidence: reports/figures/navan_episodes.png
+
+events:
+  quantile: 0.95        # high-water threshold: quantile of the train block only
+  min_separation_h: 72
+  secondary: true       # event metrics are reported as secondary
+
+lag:
+  max_h: 24
+
+soil_check:
+  point: upper_boyne
+  threshold_m3m3: 0.50
+  top_n: 20
