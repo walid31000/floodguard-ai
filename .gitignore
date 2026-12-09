@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+
+# Python generated files
+__pycache__/
+*.pyc
+
+# Testing cache
+.pytest_cache/
+
+# Raw and generated data
+data/raw/
+data/interim/
+data/processed/
+*.db
+
+# Secrets
+.env
+
+# Package build files
+*.egg-info/
+build/
+dist/
