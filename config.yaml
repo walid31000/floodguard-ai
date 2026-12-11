@@ -10,10 +10,51 @@ evaluation:
   reference: persistence
 
 features:
-  trim_lags_h: [1, 3, 6]
-  input_lookback_h: 6   # gap_flag covers hours t-6 .. t, so the lag-6 Trim value is included
-  notes:
-    - "soil moisture: standardise per column using train block statistics only (not implemented yet)"
+  # Feature table (python -m floodguard.features), built from hourly_inputs only.
+  # Every feature at t uses values at t or earlier; targets use t + horizon.
+  navan_lags_h: [0, 1, 2, 3, 6, 12, 24]   # Navan level at t - lag
+  navan_changes_h: [1, 3]                 # Navan level at t minus level at t - h
+  trim_lags_h: [1, 3, 6]                  # Trim level at t - lag (also used by the availability table)
+  trim_minus_navan: true                  # Trim minus Navan level at t, both m OD
+  rain_sums_h: [3, 6, 12, 24, 48]         # sums of the hourly values ending at t; any missing hour gives NULL
+  rain_sources: [dunsany, era5_mean]      # era5_mean is the mean of the four ERA5 cells per hour
+  soil_depths: ["0_7cm", "7_28cm"]        # z-score per cell with train block mean and std, then mean of the cells
+  # Soil statistics are fitted once on the whole train block, so train-block z-scores use later train hours; validation and test see none.
+  calendar: [hour, month]                 # sin and cos of hour of day and month
+  # Sets for ablation; each includes the one before it.
+  sets:
+    navan_only: [navan_level_m_lag0h, navan_level_m_lag1h, navan_level_m_lag2h, navan_level_m_lag3h,
+                 navan_level_m_lag6h, navan_level_m_lag12h, navan_level_m_lag24h,
+                 navan_change_1h, navan_change_3h,
+                 hour_sin, hour_cos, month_sin, month_cos]
+    plus_trim: [navan_level_m_lag0h, navan_level_m_lag1h, navan_level_m_lag2h, navan_level_m_lag3h,
+                navan_level_m_lag6h, navan_level_m_lag12h, navan_level_m_lag24h,
+                navan_change_1h, navan_change_3h,
+                hour_sin, hour_cos, month_sin, month_cos,
+                trim_level_m_lag1h, trim_level_m_lag3h, trim_level_m_lag6h, trim_minus_navan_m]
+    plus_dunsany: [navan_level_m_lag0h, navan_level_m_lag1h, navan_level_m_lag2h, navan_level_m_lag3h,
+                   navan_level_m_lag6h, navan_level_m_lag12h, navan_level_m_lag24h,
+                   navan_change_1h, navan_change_3h,
+                   hour_sin, hour_cos, month_sin, month_cos,
+                   trim_level_m_lag1h, trim_level_m_lag3h, trim_level_m_lag6h, trim_minus_navan_m,
+                   dunsany_rain_3h_mm, dunsany_rain_6h_mm, dunsany_rain_12h_mm, dunsany_rain_24h_mm,
+                   dunsany_rain_48h_mm]
+    plus_era5: [navan_level_m_lag0h, navan_level_m_lag1h, navan_level_m_lag2h, navan_level_m_lag3h,
+                navan_level_m_lag6h, navan_level_m_lag12h, navan_level_m_lag24h,
+                navan_change_1h, navan_change_3h,
+                hour_sin, hour_cos, month_sin, month_cos,
+                trim_level_m_lag1h, trim_level_m_lag3h, trim_level_m_lag6h, trim_minus_navan_m,
+                dunsany_rain_3h_mm, dunsany_rain_6h_mm, dunsany_rain_12h_mm, dunsany_rain_24h_mm,
+                dunsany_rain_48h_mm,
+                era5_mean_rain_3h_mm, era5_mean_rain_6h_mm, era5_mean_rain_12h_mm, era5_mean_rain_24h_mm,
+                era5_mean_rain_48h_mm, soil_0_7cm_z, soil_7_28cm_z]
+  # Availability hourly table only: its gap_flag covers hours t-6 .. t.
+  input_lookback_h: 6
+  # Exploratory figures, computed on the train block only
+  figures:
+    trim_lag_max_h: 24
+    rain_lag_max_h: 48
+    event_window_h: 72
 
 paths:
   raw_dir: data/raw

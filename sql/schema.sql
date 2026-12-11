@@ -143,31 +143,43 @@ CREATE TABLE IF NOT EXISTS hourly_inputs (
     lower_boyne_soil_7_28cm REAL
 );
 
--- Column names follow floodguard.features.feature_columns; target_3h and
--- target_6h hold the table's navan_target_3h and navan_target_6h.
+-- Column names and order follow floodguard.features.hourly_features_columns:
+-- the features from config.yaml, gap_flag (1 when any feature is NULL) and
+-- the targets. Written by python -m floodguard.features.
 CREATE TABLE IF NOT EXISTS hourly_features (
     timestamp_utc TEXT PRIMARY KEY,
-    gap_flag INTEGER NOT NULL,
-    target_3h REAL,
-    target_6h REAL,
-    navan_level_m REAL,
-    trim_level_m REAL,
-    dunsany_rain_mm REAL,
-    upper_boyne_precip_mm REAL,
-    upper_boyne_soil_0_7cm REAL,
-    upper_boyne_soil_7_28cm REAL,
-    deel_precip_mm REAL,
-    deel_soil_0_7cm REAL,
-    deel_soil_7_28cm REAL,
-    mid_boyne_precip_mm REAL,
-    mid_boyne_soil_0_7cm REAL,
-    mid_boyne_soil_7_28cm REAL,
-    lower_boyne_precip_mm REAL,
-    lower_boyne_soil_0_7cm REAL,
-    lower_boyne_soil_7_28cm REAL,
+    navan_level_m_lag0h REAL,
+    navan_level_m_lag1h REAL,
+    navan_level_m_lag2h REAL,
+    navan_level_m_lag3h REAL,
+    navan_level_m_lag6h REAL,
+    navan_level_m_lag12h REAL,
+    navan_level_m_lag24h REAL,
+    navan_change_1h REAL,
+    navan_change_3h REAL,
     trim_level_m_lag1h REAL,
     trim_level_m_lag3h REAL,
-    trim_level_m_lag6h REAL
+    trim_level_m_lag6h REAL,
+    trim_minus_navan_m REAL,
+    dunsany_rain_3h_mm REAL,
+    dunsany_rain_6h_mm REAL,
+    dunsany_rain_12h_mm REAL,
+    dunsany_rain_24h_mm REAL,
+    dunsany_rain_48h_mm REAL,
+    era5_mean_rain_3h_mm REAL,
+    era5_mean_rain_6h_mm REAL,
+    era5_mean_rain_12h_mm REAL,
+    era5_mean_rain_24h_mm REAL,
+    era5_mean_rain_48h_mm REAL,
+    soil_0_7cm_z REAL,
+    soil_7_28cm_z REAL,
+    hour_sin REAL,
+    hour_cos REAL,
+    month_sin REAL,
+    month_cos REAL,
+    gap_flag INTEGER NOT NULL,
+    navan_target_3h REAL,
+    navan_target_6h REAL
 );
 
 CREATE TABLE IF NOT EXISTS model_runs (
