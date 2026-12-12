@@ -204,3 +204,82 @@ soil_check:
   point: upper_boyne
   threshold_m3m3: 0.50
   top_n: 20
+
+models:
+  # Experiment E1 (python -m floodguard.train_eval). Grids are searched on validation RMSE.
+  random_seed: 42
+  feature_set: plus_era5
+  permutation_repeats: 5      # permutation importance on the validation block
+  peak_window_h: 24           # predicted peak searched within this many hours of the observed peak
+  figure_window_h: 72
+  ridge:
+    grid:
+      alpha: [0.1, 1, 10, 100]
+  rf:
+    n_estimators: 300
+    grid:
+      max_depth: [null, 20]
+      min_samples_leaf: [5, 20]
+      max_features: [0.33, 1.0]
+  hgb:
+    grid:
+      learning_rate: [0.05, 0.1]
+      max_iter: [200, 500]
+      max_leaf_nodes: [15, 31]
+      min_samples_leaf: [20, 50]
+
+deep:
+  # Experiment E4 (python -m floodguard.deep). Runs on the CPU only.
+  seed: 42
+  threads: 2
+  eval_batch: 4096            # batch size for prediction only; does not affect training
+  mlp:
+    feature_set: plus_era5
+    hidden_layers: 2
+    dropout: 0.1
+    learning_rate: 0.001
+    batch_size: 256
+    max_epochs: 100
+    patience: 10              # epochs without a lower validation RMSE before stopping
+    grid:
+      hidden_size: [64, 128]
+  lstm:
+    window_h: 48              # hours t-47 .. t
+    channels: [navan_level_m, trim_level_m, dunsany_rain_mm, era5_mean_rain_mm,
+               soil_0_7cm_z, soil_7_28cm_z, hour_sin, hour_cos, month_sin, month_cos]
+    layers: 1
+    learning_rate: 0.001
+    batch_size: 256
+    max_epochs: 50
+    patience: 8
+    grid:
+      hidden_size: [32, 64]
+  figures:
+    event_peak_utc: "2025-11-15T18:00:00Z"
+    event_window_h: 72
+    event_models: [persistence, ridge, mlp, lstm]
+
+ablation:
+  # Experiment E2 (python -m floodguard.ablation): each set re-tuned with the E1 grids
+  models: [ridge, hgb]
+  sets: [navan_only, plus_trim, plus_dunsany, plus_era5]
+
+dropout:
+  # Experiment E3 (python -m floodguard.dropout)
+  seed: 42
+  times: 500                  # test issue times usable at every horizon
+  gaps_h: [1, 3, 6]           # the source has no readings in hours t-g+1 .. t
+  models: [ridge, hgb]
+  fallbacks: [last_value, reduced_model, abstain]
+  sources:
+    trim: [trim_level_m]
+    rain: [dunsany_rain_mm, upper_boyne_precip_mm, deel_precip_mm, mid_boyne_precip_mm, lower_boyne_precip_mm]
+
+uncertainty:
+  # python -m floodguard.uncertainty
+  coverage: 0.90              # split conformal on absolute validation residuals
+  bootstrap:
+    block_h: 168
+    resamples: 2000
+    level: 0.95
+    seed: 42
