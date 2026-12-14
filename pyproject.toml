@@ -8,18 +8,20 @@ version = "0.1.0"
 description = "Short-term water level forecasting for the River Boyne at Navan Weir"
 readme = "README.md"
 requires-python = ">=3.11"
+# Exact versions used for the reported runs; requirements.txt pins the full environment.
 dependencies = [
-    "pandas",
-    "numpy",
-    "requests",
-    "pyyaml",
-    "matplotlib",
-    "scikit-learn",
-    "torch",
+    "pandas==3.1.2",
+    "numpy==2.4.6",
+    "requests==2.34.2",
+    "pyyaml==6.0.4",
+    "matplotlib==3.11.2",
+    "scikit-learn==1.9.1",
+    "torch==2.15.0",
+    "streamlit==1.68.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest==9.2.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

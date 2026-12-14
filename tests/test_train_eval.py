@@ -2,6 +2,7 @@ import copy
 import json
 import shutil
 import sqlite3
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -10,7 +11,7 @@ import pytest
 from floodguard.config import PROJECT_ROOT, load_config
 from floodguard.features import block_bounds, build_features, input_columns
 from floodguard.results_report import memory_table, results_table
-from floodguard.train_eval import (MODELS, SCENARIO, baseline_change, block_metrics, mae, peak_errors, rmse,
+from floodguard.train_eval import (MODELS, SCENARIO, baseline_change, block_metrics, git_commit, mae, peak_errors, rmse,
                                    run_experiment, skill, split_rows, write_runs)
 
 CONFIG = load_config()
@@ -228,3 +229,23 @@ def test_stored_e1_table_matches_stored_metrics():
         assert row.val_rmse == pytest.approx(metrics["validation"]["rmse"], rel=1e-12)
         assert row.test_rmse == pytest.approx(metrics["test"]["rmse"], rel=1e-12)
         assert row.test_skill == pytest.approx(metrics["test"]["skill"], rel=1e-9, abs=1e-12)
+
+
+def test_git_commit_ignores_reports_and_data(tmp_path):
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    for name in ("src/floodguard/a.py", "reports/r.md", "reports/figures/f.png", "data/manifest.csv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x\n")
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True).stdout.strip()
+
+    assert git_commit(tmp_path) == head
+    for name in ("reports/r.md", "reports/figures/f.png", "data/manifest.csv"):
+        (tmp_path / name).write_text("changed\n")
+    assert git_commit(tmp_path) == head
+    (tmp_path / "src/floodguard/a.py").write_text("changed\n")
+    assert git_commit(tmp_path) == head + "-dirty"

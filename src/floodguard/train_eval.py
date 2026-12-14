@@ -292,15 +292,20 @@ def run_config(run, context, config):
 
 
 def git_commit(root=PROJECT_ROOT):
-    """HEAD commit, with -dirty when the working tree has changes."""
+    """HEAD commit, with -dirty when a tracked file outside reports/ and data/ differs from HEAD.
+
+    Generated outputs do not count, so a full rebuild at a clean commit records a clean hash throughout.
+    """
     try:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True,
                               check=True).stdout.strip()
-        status = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True,
-                                check=True).stdout.strip()
+        changed = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", ".", ":(exclude)reports", ":(exclude)data"],
+                                 cwd=root, capture_output=True)
     except (OSError, subprocess.CalledProcessError):
         return None
-    return head + ("-dirty" if status else "")
+    if changed.returncode not in (0, 1):
+        return None
+    return head + ("-dirty" if changed.returncode else "")
 
 
 def write_runs(runs, context, config, root=PROJECT_ROOT, commit=None):
