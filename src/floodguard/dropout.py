@@ -109,6 +109,14 @@ def rebuild(inputs, times, config, soil_stats, change=None):
     return pd.DataFrame(rows, index=times)
 
 
+def fit_reduced(frame, kept, features, source, model, horizon, config):
+    """The model tuned on train and validation without the source's features. Returns (params, features, model)."""
+    reduced = [name for name in features if name not in source_features(config, source)]
+    small = block_data(frame, kept, reduced, horizon)
+    chosen, estimator, _ = choose(model, small["train"], small["validation"], config)
+    return chosen, reduced, estimator
+
+
 def run_experiment(frame, inputs, config, settings):
     """Every source, gap, fallback, model and horizon. settings: E1 config_json by (model, horizon)."""
     times = pick_times(frame, config)
@@ -152,9 +160,8 @@ def run_experiment(frame, inputs, config, settings):
             runs.append(case_run(model, horizon, None, 0, "none", chosen, features, issue(full, stored, features),
                                  len(times)))
             for source in config["dropout"]["sources"]:
-                reduced = [name for name in features if name not in source_features(config, source)]
-                small = block_data(frame, kept, reduced, horizon)
-                reduced_chosen, reduced_model, _ = choose(model, small["train"], small["validation"], config)
+                reduced_chosen, reduced, reduced_model = fit_reduced(frame, kept, features, source, model, horizon,
+                                                                     config)
                 for gap in config["dropout"]["gaps_h"]:
                     case = cases[(source, gap)]
                     out = {"last_value": (chosen, features, issue(full, case["filled"], features)),

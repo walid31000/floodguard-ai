@@ -1,11 +1,13 @@
 """Logic behind the Streamlit dashboard in app.py.
 
 Everything reads the SQLite database through a read-only connection; nothing
-is downloaded or written. The what-if scenario refits ridge with its stored E1
-settings and rebuilds one row's features with the code used by
+is downloaded or written. The what-if scenario refits ridge and hgb with their
+stored E1 settings and rebuilds one row's features with the code used by
 floodguard.dropout, from hourly_inputs up to the chosen hour only. The manual
 forecast starts from one stored feature row, applies the values the user
-entered, and runs ridge and hgb refitted with their stored E1 settings.
+entered, and runs ridge and hgb refitted with their stored E1 settings. The
+sensor outage removes one source's readings before the chosen hour and applies
+the E3 fallbacks with floodguard.dropout's own functions.
 """
 
 import csv
@@ -17,7 +19,7 @@ import pandas as pd
 
 from floodguard.config import PROJECT_ROOT
 from floodguard.deep_report import ALL_MODELS
-from floodguard.dropout import row_features, source_columns, window
+from floodguard.dropout import drop, fill_last, fit_reduced, rebuild, row_features, source_columns, window
 from floodguard.features import input_columns, soil_train_stats
 from floodguard.train_eval import LEVEL, block_data, make_estimator, rmse, split_rows
 
@@ -28,6 +30,41 @@ SOURCES = {
     "Dunsany rain, Met Eireann": (["dunsany_rain_mm"], "met_eireann_hourly", ""),
     "ERA5, Open-Meteo": (None, "open_meteo_era5", ""),
 }
+
+# the theme in .streamlit/config.toml uses the same colours
+PALETTE = {"dark": "#0F2A3A", "accent": "#13766F", "warm": "#B4561C", "background": "#F4F7F6",
+           "secondary": "#E4ECEA", "text": "#43545C"}
+
+MODEL_NAMES = {"persistence": "Persistence", "upstream_rule": "Upstream rule", "ridge": "Ridge",
+               "rf": "Random forest", "hgb": "Gradient boosting", "mlp": "MLP", "lstm": "LSTM"}
+MODEL_COLOURS = {"persistence": "#8A969C", "upstream_rule": "#7B6FA8", "ridge": "#13766F", "rf": "#2F6DB5",
+                 "hgb": "#B4561C", "mlp": "#C9A227", "lstm": "#A04A6C"}
+OBSERVED = "#0F2A3A"
+
+# column: (label, number format or None)
+COLUMNS = {
+    "model": ("Model", None), "horizon (h)": ("Horizon (h)", None), "forecasts": ("Forecasts", None),
+    "rmse_m": ("RMSE (m)", "%.3f"), "coverage": ("90% interval coverage", "%.2f"),
+    "y_pred": ("Forecast (m OD)", "%.3f"), "lower": ("90% lower (m OD)", "%.3f"),
+    "upper": ("90% upper (m OD)", "%.3f"), "y_true": ("Observed (m OD)", "%.3f"), "error_m": ("Error (m)", "%.3f"),
+    "input": ("Input", None), "value": ("Value", "%.3f"),
+    "baseline (m OD)": ("Baseline (m OD)", "%.3f"), "scenario (m OD)": ("Scenario (m OD)", "%.3f"),
+    "difference (m)": ("Difference (m)", "%.3f"),
+    "fallback": ("Fallback", None), "features": ("Features", None), "forecast (m OD)": ("Forecast (m OD)", "%.3f"),
+    "observed (m OD)": ("Observed (m OD)", "%.3f"), "error (m)": ("Error (m)", "%.3f"),
+    "change from now (m)": ("Change from now (m)", "%.3f"), "90% interval (m OD)": ("90% interval (m OD)", None),
+    "flood threshold": ("Flood threshold", None),
+    "source": ("Source", None), "last_timestamp_utc": ("Last reading (UTC)", None),
+    "retrieved_at": ("Retrieved (UTC)", None),
+}
+
+
+def named(table):
+    """The table with readable model names."""
+    out = table.copy()
+    if "model" in out.columns:
+        out["model"] = out["model"].map(lambda m: MODEL_NAMES.get(m, m))
+    return out
 
 
 def readonly_uri(path):
@@ -150,6 +187,28 @@ def at_time(conn, t, horizon):
     return frame.sort_values("order")[["model", "y_pred", "lower", "upper", "y_true", "error_m"]].reset_index(drop=True)
 
 
+def kpis(conn, t, horizons, level):
+    """Cards for the issue time t as (label, value, delta): the Navan level, the stored ridge forecasts with their
+    change from now, and the flood status in words ("Below" with "flood threshold (... m OD)" under it)."""
+    reading = observed(conn, t, t)
+    now = float(reading.iloc[0]) if len(reading) and pd.notna(reading.iloc[0]) else None
+    cards = [("Navan level now (m OD)", "no reading" if now is None else f"{now:.3f}", None)]
+    for h in horizons:
+        table = at_time(conn, t, h)
+        ridge = table[table["model"] == "ridge"]["y_pred"]
+        if ridge.empty or pd.isna(ridge.iloc[0]):
+            cards.append((f"Ridge forecast at +{h} h (m OD)", "no forecast", None))
+        else:
+            value = float(ridge.iloc[0])
+            cards.append((f"Ridge forecast at +{h} h (m OD)", f"{value:.3f}",
+                          None if now is None else f"{value - now:+.3f} m from now"))
+    if now is None:
+        cards.append(("Flood status now", "no reading", None))
+    else:
+        cards.append(("Flood status now", "Above" if now > level else "Below", f"flood threshold ({level:.3f} m OD)"))
+    return cards
+
+
 def key_inputs(conn, t):
     stamp = t.strftime("%Y-%m-%dT%H:%M:%SZ")
     row = pd.read_sql("SELECT navan_level_m_lag0h, trim_minus_navan_m, navan_change_1h, navan_change_3h, "
@@ -174,23 +233,22 @@ def key_inputs(conn, t):
 # What-if
 
 
+def model_settings(conn, model, horizon):
+    run = runs(conn)
+    return run[(run["scenario"] == "E1") & (run["model"] == model) & (run["horizon_h"] == horizon)]["config"].iloc[0]
+
+
 def fit_model(conn, config, model, horizon, frame):
     """An E1 model refitted on the train block with its stored settings. Returns (estimator, features)."""
-    run = runs(conn)
-    settings = run[(run["scenario"] == "E1") & (run["model"] == model) & (run["horizon_h"] == horizon)]
-    settings = settings["config"].iloc[0]
+    settings = model_settings(conn, model, horizon)
     kept, _ = split_rows(frame, horizon, config)
     data = block_data(frame, kept, settings["features"], horizon)
     estimator = make_estimator(model, settings["chosen_params"], config)
     return estimator.fit(data["train"]["X"], data["train"]["change"]), settings["features"]
 
 
-def fit_ridge(conn, config, horizon, frame):
-    return fit_model(conn, config, "ridge", horizon, frame)
-
-
 def scenario(inputs, t, model, config, soil_stats, rain_mm=0.0, trim_m=0.0):
-    """Ridge forecast at t after adding rain_mm (spread evenly) to every rain input and trim_m to the Trim level
+    """Forecast at t after adding rain_mm (spread evenly) to every rain input and trim_m to the Trim level
     over the last whatif_hours hours. Reads hourly_inputs up to t only. None when a feature is missing."""
     estimator, features = model
     hours = config["dashboard"]["whatif_hours"]
@@ -205,6 +263,17 @@ def scenario(inputs, t, model, config, soil_stats, rain_mm=0.0, trim_m=0.0):
     return float(row[LEVEL] + estimator.predict(row.to_frame().T.astype(float))[0])
 
 
+def whatif_table(baseline, changed):
+    """One row per model and horizon; baseline and changed: {model: {horizon: m OD or None}}."""
+    rows = []
+    for model, values in baseline.items():
+        for h, b in values.items():
+            c = changed[model][h]
+            rows.append({"model": model, "horizon (h)": h, "baseline (m OD)": b, "scenario (m OD)": c,
+                         "difference (m)": None if b is None or c is None else c - b})
+    return pd.DataFrame(rows)
+
+
 def load_frames(conn, config):
     """hourly_features, hourly_inputs and the train soil statistics, read through conn."""
     frame = read_table(conn, "hourly_features")
@@ -212,28 +281,120 @@ def load_frames(conn, config):
     return frame, inputs, soil_train_stats(inputs, config)
 
 
-def replay_figure(obs, frame, level, interval_model, horizon):
-    import matplotlib
+def rgba(colour, alpha):
+    r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r}, {g}, {b}, {alpha})"
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
-    fig, ax = plt.subplots(figsize=(11, 4.5), layout="constrained")
-    ax.plot(obs.index, obs.to_numpy(), color="black", linewidth=2, label="observed Navan level")
-    for model, part in frame.groupby("model", sort=False):
-        part = part.sort_values("target")
-        line, = ax.plot(part["target"], part["y_pred"], linewidth=1, label=model)
-        if model == interval_model and part["lower"].notna().any():
-            ax.fill_between(part["target"], part["lower"], part["upper"], color=line.get_color(), alpha=0.2,
-                            label=f"{model} 90% interval")
-    ax.axhline(level, color="tab:red", linestyle="--", linewidth=1, label=f"flood threshold {level:.3f} m OD")
-    ax.set_ylabel("Navan level (m OD)")
-    ax.set_xlabel("UTC (forecasts at the time they forecast)")
-    ax.set_title(f"{horizon} h ahead")
-    ax.legend(fontsize=8, ncols=3, loc="upper left")
-    ax.grid(alpha=0.3)
+def style(fig, xtitle, ytitle="Navan level (m OD)"):
+    fig.update_layout(plot_bgcolor="white", paper_bgcolor="rgba(0,0,0,0)",
+                      font={"color": PALETTE["text"]}, margin={"l": 60, "r": 20, "t": 90, "b": 50},
+                      legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0, "title": None},
+                      hoverlabel={"namelength": -1})
+    fig.update_xaxes(gridcolor=PALETTE["secondary"], linecolor=PALETTE["secondary"], title=xtitle)
+    fig.update_yaxes(gridcolor=PALETTE["secondary"], linecolor=PALETTE["secondary"], title=ytitle)
     return fig
 
+
+def band(fig, x, low, high, colour, name, alpha=0.2, edge=0):
+    """A shaded 90% interval: the lower edge, then the upper edge filled down to it. edge is the edge line width."""
+    import plotly.graph_objects as go
+
+    line = {"width": edge, "color": colour}
+    fig.add_trace(go.Scatter(x=x, y=low, mode="lines", line=line, showlegend=False, hoverinfo="skip",
+                             legendgroup=name, name=name))
+    fig.add_trace(go.Scatter(x=x, y=high, mode="lines", line=line, fill="tonexty",
+                             fillcolor=rgba(colour, alpha), name=name, legendgroup=name, hoverinfo="skip"))
+
+
+def replay_figure(obs, frame, level, interval_model, horizon):
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    time = "%{x|%Y-%m-%d %H:%M} UTC"
+    for model, part in frame.groupby("model", sort=False):
+        part = part.sort_values("target")
+        if model == interval_model and part["lower"].notna().any():
+            band(fig, part["target"], part["lower"], part["upper"], MODEL_COLOURS.get(model, PALETTE["text"]),
+                 f"{MODEL_NAMES.get(model, model)} 90% interval")
+    fig.add_trace(go.Scatter(x=obs.index, y=obs.to_numpy(), mode="lines", name="Observed Navan level",
+                             line={"color": OBSERVED, "width": 2.5},
+                             hovertemplate=f"{time}<br>Observed<br>%{{y:.3f}} m OD<extra></extra>"))
+    for model, part in frame.groupby("model", sort=False):
+        part = part.sort_values("target")
+        name = MODEL_NAMES.get(model, model)
+        fig.add_trace(go.Scatter(x=part["target"], y=part["y_pred"], mode="lines", name=name,
+                                 line={"color": MODEL_COLOURS.get(model, PALETTE["text"]), "width": 1.5},
+                                 hovertemplate=f"{time}<br>{name}<br>%{{y:.3f}} m OD<extra></extra>"))
+    if len(obs):
+        fig.add_trace(go.Scatter(x=[obs.index[0], obs.index[-1]], y=[level, level], mode="lines",
+                                 name=f"flood threshold {level:.3f} m OD", hoverinfo="skip",
+                                 line={"color": PALETTE["warm"], "dash": "dash", "width": 1}))
+    style(fig, f"UTC, forecasts {horizon} h ahead shown at the time they forecast")
+    return fig
+
+
+def level_figure(now, lines, level, xtitle):
+    """Level now and at each horizon.
+
+    lines: [(name, {horizon: m OD}, colour, dash, {horizon: half-width} or None)]; a line with a missing value
+    is left out, and a half-width for every horizon shades that line's 90% interval. The y axis fits the lines
+    and intervals; the flood threshold is a line inside that range and a note outside it."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    ticks = sorted({h for _, values, *_ in lines for h in values})
+    x, text = [0, *ticks], ["now", *(f"+{h} h" for h in ticks)]
+    shown = []
+    for name, values, colour, dash, half in lines:
+        if now is None or pd.isna(now) or any(values.get(h) is None for h in ticks):
+            continue
+        y = [now, *(values[h] for h in ticks)]
+        if half and all(half.get(h) is not None for h in ticks):
+            low, high = [now, *(values[h] - half[h] for h in ticks)], [now, *(values[h] + half[h] for h in ticks)]
+            band(fig, x, low, high, colour, f"{name} 90% interval", alpha=0.15, edge=0.75)
+            shown += low + high
+        fig.add_trace(go.Scatter(x=x, y=y, mode="lines+markers", name=name, customdata=text,
+                                 line={"color": colour, "dash": dash, "width": 2},
+                                 hovertemplate=f"%{{customdata}}<br>{name}<br>%{{y:.3f}} m OD<extra></extra>"))
+        shown += y
+    label = f"flood threshold {level:.3f} m OD"
+    inside = True
+    if shown:
+        margin = max(0.1 * (max(shown) - min(shown)), 0.005)
+        bottom, top = min(shown) - margin, max(shown) + margin
+        fig.update_yaxes(range=[bottom, top])
+        inside = bottom <= level <= top
+    if inside:
+        fig.add_trace(go.Scatter(x=[0, x[-1]], y=[level, level], mode="lines", name=label, hoverinfo="skip",
+                                 line={"color": PALETTE["warm"], "dash": "dash", "width": 1}))
+    else:
+        fig.add_annotation(text=f"{label}, {'above' if level > top else 'below'} this range", xref="paper",
+                           yref="paper", x=1, y=0, xanchor="right", yanchor="bottom", showarrow=False,
+                           font={"size": 11, "color": PALETTE["warm"]})
+    fig.update_xaxes(tickvals=x, ticktext=text, range=[-0.3, x[-1] + 0.3])
+    return style(fig, xtitle)
+
+
+def whatif_figure(now, baseline, changed, q, level):
+    """baseline and changed: {model: {horizon: m OD}}; q: {(model, horizon): half-width}, shaded on the scenario."""
+    lines = []
+    for model in baseline:
+        name, colour = MODEL_NAMES.get(model, model), MODEL_COLOURS.get(model, PALETTE["text"])
+        lines.append((f"{name} baseline", baseline[model], colour, "dot", None))
+        lines.append((f"{name} scenario", changed[model], colour, "solid",
+                      {h: q.get((model, h)) for h in changed[model]}))
+    return level_figure(now, lines, level, "Time after the issue time")
+
+
+def manual_figure(now, table, q, level):
+    """One line per model from a manual_forecast table; q: {(model, horizon): half-width}."""
+    lines = []
+    for model, part in table.groupby("model", sort=False):
+        values = dict(zip(part["horizon (h)"], part["forecast (m OD)"]))
+        lines.append((MODEL_NAMES.get(model, model), values, MODEL_COLOURS.get(model, PALETTE["text"]), "solid",
+                      {h: q.get((model, h)) for h in values}))
+    return level_figure(now, lines, level, "Time after the entered values")
 
 
 # ---------------------------------------------------------------------------
@@ -322,13 +483,6 @@ def out_of_range(values, ranges):
             if name in ranges and not ranges[name][0] <= value <= ranges[name][1]}
 
 
-def default_start(frame, conn):
-    """The last test hour whose feature row is complete."""
-    first, last = test_range(conn)
-    test = frame[(frame.index >= first) & (frame.index <= last)]
-    return test.index[test["gap_flag"] == 0][-1]
-
-
 def stored_q(conn, model, horizon):
     """The conformal half-width stored with an E1 run (upper - y_pred), or None."""
     run = runs(conn)
@@ -352,4 +506,45 @@ def manual_forecast(row, fitted, q, level):
                     "90% interval (m OD)": "not stored" if half is None
                     else f"{value - half:.3f} to {value + half:.3f}",
                     "flood threshold": f"above {level:.3f} m OD" if value > level else f"below {level:.3f} m OD"})
+    return pd.DataFrame(out)
+
+
+# ---------------------------------------------------------------------------
+# Sensor outage
+
+
+def fit_outage(conn, config, model, horizon, source, frame):
+    """The E1 model and the E3 reduced model without the source: (estimator, features, reduced, reduced features)."""
+    estimator, features = fit_model(conn, config, model, horizon, frame)
+    kept, _ = split_rows(frame, horizon, config)
+    _, reduced_features, reduced = fit_reduced(frame, kept, features, source, model, horizon, config)
+    return estimator, features, reduced, reduced_features
+
+
+def outage(inputs, t, source, gap, fitted, config, soil_stats):
+    """Forecasts at t when the source has no readings in hours t-gap+1 .. t, per horizon and fallback, as in E3.
+
+    fitted is keyed by horizon (see fit_outage). Forecasts and errors are NaN where none is issued."""
+    columns = source_columns(config, source)
+    valid = {column: inputs[column].dropna() for column in columns}
+    times = pd.DatetimeIndex([t])
+    plain = rebuild(inputs, times, config, soil_stats).iloc[0]
+    masked = rebuild(inputs, times, config, soil_stats, lambda w, s: drop(w, s, gap, columns)).iloc[0]
+    filled = rebuild(inputs, times, config, soil_stats, lambda w, s: fill_last(w, s, gap, columns, valid)).iloc[0]
+
+    def issue(estimator, row, features):
+        if estimator is None or row[features].isna().any():
+            return float("nan")
+        return float(row[LEVEL] + estimator.predict(row[features].to_frame().T.astype(float))[0])
+
+    out = []
+    for horizon, (full, features, reduced, reduced_features) in fitted.items():
+        actual = float(inputs["navan_level_m"].get(t + pd.Timedelta(hours=horizon), float("nan")))
+        cases = [("no gap", "all", issue(full, plain, features)),
+                 ("last value", "all", issue(full, filled, features)),
+                 ("reduced model", f"without {source}", issue(reduced, masked, reduced_features)),
+                 ("abstain", "none", float("nan"))]
+        for fallback, used, value in cases:
+            out.append({"horizon (h)": horizon, "fallback": fallback, "features": used, "forecast (m OD)": value,
+                        "observed (m OD)": actual, "error (m)": value - actual})
     return pd.DataFrame(out)
